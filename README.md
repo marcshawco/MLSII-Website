@@ -8,11 +8,36 @@ This repository currently includes:
 - A Link in Bio page
 - A GAMELIFE Privacy Policy page for iOS App Store compliance
 
-## Current Scope (Important)
+## Tesla control (via the shared MCP)
 
-The old **Project Tesla** integration has been fully removed from this codebase.
+The `/mcp` server that holds the shared AI memory also exposes `tesla_*` tools. With them, Claude, Gemini, Grok and Muse can control Marcus's car through Tesla's Fleet API, using signed vehicle commands. The code is in `tesla.py`.
 
-There are no Tesla routes, OAuth flows, Fleet API calls, or Tesla assets in the current app.
+**Tiers**
+
+| Tier | Tools | What happens |
+|---|---|---|
+| Read | `tesla_status` | Runs right away. Location is never included. |
+| Instant | `tesla_climate`, `tesla_charging`, `tesla_navigate`, `tesla_lock` | Runs right away. Each assistant can make at most 10 per hour. |
+| Approval | `tesla_sensitive` (frunk, trunk, windows, honk, flash, Sentry off) and `tesla_location` | Creates a request that Marcus approves at `/context/admin/tesla` within 5 minutes. Approving needs the password entered in the last 10 minutes. |
+
+- Assistants can never unlock the car or use remote start.
+- Wakes are capped at 15 a day, and all Tesla calls together are capped at 150 a day.
+- Every call is logged in `tesla_commands`.
+- Tokens are stored in Neon, encrypted with `TESLA_TOKEN_KEY`. Tesla rotates the refresh token on every use, so refreshes lock the row first.
+
+**One-time setup** (production only):
+1. Rotate the Tesla account password, sign out all sessions, and enable 2FA. The old password sat in Vercel env vars.
+2. Delete the old env vars on `mlsii-website`: `TESLA_PASSWORD`, `TESLA_EMAIL`, `TESLA_ID_TOKEN`, `TESLA_ACCESS_TOKEN`, `TESLA_REFRESH_TOKEN`, `TESLA_EXPIRES_IN`, `TESLA_EXPIRES_AT` and `TESLA_TOKEN_TYPE`.
+3. In the developer.tesla.com app:
+   - set the allowed origin to `https://www.marcshaw.co` and the redirect URI to `https://www.marcshaw.co/tesla/callback`
+   - turn on these scopes: vehicle info, location, commands and charging
+   - rotate the client secret
+4. Run `python scripts/tesla_setup.py keygen`. Then add `TESLA_PRIVATE_KEY`, `TESLA_TOKEN_KEY` and the new `TESLA_CLIENT_SECRET` as **Sensitive, Production-only** vars, and run `python scripts/migrate.py`.
+5. Deploy. Check that `/.well-known/appspecific/com.tesla.3p.public-key.pem` serves the key. Then run `python scripts/tesla_setup.py register` and `... check`.
+6. Open `https://tesla.com/_ak/www.marcshaw.co` on your phone and approve the virtual key in the car.
+7. Go to `/context/admin/tesla` and click **Connect Tesla**.
+
+To shut it down, disconnect on the admin page. Then revoke the app in your Tesla account settings and remove the key from the car's Locks screen.
 
 ## Tech Stack
 

@@ -183,3 +183,57 @@ CREATE TABLE IF NOT EXISTS import_items (
 );
 CREATE INDEX IF NOT EXISTS import_items_queue_idx
     ON import_items (happened_at NULLS LAST, id) WHERE status IN ('queued', 'processing');
+
+-- Tesla control. One connected account; tokens are Fernet-encrypted with
+-- TESLA_TOKEN_KEY. Tesla rotates refresh tokens on every use, so refreshes
+-- lock this row (SELECT ... FOR UPDATE) to avoid burning the token twice.
+CREATE TABLE IF NOT EXISTS tesla_account (
+    id               smallint PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    access_token_enc text NOT NULL,
+    refresh_token_enc text NOT NULL,
+    expires_at       timestamptz NOT NULL,
+    scopes           text NOT NULL DEFAULT '',
+    vin              text,
+    display_name     text,
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    updated_at       timestamptz NOT NULL DEFAULT now()
+);
+
+-- PKCE state for the owner's "Connect Tesla" flow.
+CREATE TABLE IF NOT EXISTS tesla_oauth_states (
+    state         text PRIMARY KEY,
+    code_verifier text NOT NULL,
+    created_at    timestamptz NOT NULL DEFAULT now()
+);
+
+-- Audit log of every Tesla tool call (also the source for rate limits).
+CREATE TABLE IF NOT EXISTS tesla_commands (
+    id         bigserial PRIMARY KEY,
+    peer_id    text NOT NULL,
+    tool       text NOT NULL,
+    command    text NOT NULL,
+    args       jsonb NOT NULL DEFAULT '{}'::jsonb,
+    tier       text NOT NULL CHECK (tier IN ('read', 'instant', 'approval')),
+    outcome    text NOT NULL CHECK (outcome IN ('ok', 'error', 'rate_limited', 'pending', 'denied')),
+    woke       boolean NOT NULL DEFAULT false,
+    detail     text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS tesla_commands_recent_idx ON tesla_commands (created_at DESC);
+CREATE INDEX IF NOT EXISTS tesla_commands_peer_idx ON tesla_commands (peer_id, created_at DESC);
+
+-- Actions that wait for Marcus to approve on /context/admin/tesla.
+CREATE TABLE IF NOT EXISTS tesla_pending (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    peer_id     text NOT NULL,
+    command     text NOT NULL,
+    args        jsonb NOT NULL DEFAULT '{}'::jsonb,
+    reason      text NOT NULL DEFAULT '',
+    status      text NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'denied', 'expired', 'executed', 'failed')),
+    result      text NOT NULL DEFAULT '',
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    expires_at  timestamptz NOT NULL,
+    decided_at  timestamptz
+);
+CREATE INDEX IF NOT EXISTS tesla_pending_open_idx ON tesla_pending (created_at DESC) WHERE status = 'pending';

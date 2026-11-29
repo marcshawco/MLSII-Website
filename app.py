@@ -26,6 +26,7 @@ import mcp_handler
 import memory
 import oauth_routes
 import reasoning
+import tesla
 import worker_auth
 
 app = Flask(__name__, static_folder='static')
@@ -77,6 +78,8 @@ NO_STORE_ENDPOINTS = frozenset({
     'context_import_step',
     'context_import_status',
     'context_export',
+    'tesla_admin',
+    'tesla_callback',
 })
 
 # Warm lambda instances can reuse this to avoid re-fetching Bunny on every request.
@@ -538,8 +541,9 @@ def context_login():
     if missing:
         return missing
 
+    next_url = _safe_next(request.values.get('next'))
     if _context_unlocked() and request.method == 'GET':
-        return redirect('/context/admin')
+        return redirect(next_url)
 
     error = None
     if request.method == 'POST':
@@ -548,10 +552,20 @@ def context_login():
             session.clear()
             session['context_unlocked'] = True
             session['csrf'] = secrets.token_urlsafe(24)
+            session['reauth_at'] = time.time()
             session.permanent = True
-            return redirect('/context/admin')
+            return redirect(next_url)
 
-    return render_template('context_login.html', error=error)
+    return render_template('context_login.html', error=error,
+                           next_url=next_url if next_url != '/context/admin' else '')
+
+
+def _safe_next(value):
+    """Only same-site admin paths are allowed as post-login redirects."""
+    value = (value or '').strip()
+    if value.startswith('/context/admin') and '//' not in value and '\\' not in value:
+        return value
+    return '/context/admin'
 
 
 def _admin_action(form):
@@ -722,6 +736,97 @@ def import_step_endpoint():
         return _json_no_store({'error': 'DATABASE_URL is not configured.'}, 503)
     budget = 240.0 if request.headers.get('User-Agent', '').startswith('vercel-cron') else 120.0
     return _json_no_store(memory.run_import_step(time_budget_s=budget))
+
+
+# --------------------------------------------------------------------------- Tesla
+
+@app.route('/.well-known/appspecific/com.tesla.3p.public-key.pem', methods=['GET'])
+def tesla_public_key():
+    try:
+        pem = tesla.public_key_pem()
+    except (ValueError, tesla.TeslaError):
+        app.logger.exception('TESLA_PRIVATE_KEY is invalid')
+        pem = None
+    if not pem:
+        return Response('Not configured\n', status=404, mimetype='text/plain')
+    return Response(pem, mimetype='application/x-pem-file',
+                    headers={'Cache-Control': 'public, max-age=300'})
+
+
+def _fresh_reauth():
+    return time.time() - float(session.get('reauth_at') or 0) < tesla.REAUTH_WINDOW_SECONDS
+
+
+def _tesla_action(form):
+    action = (form.get('action') or '').strip()
+    if action == 'connect':
+        return None, tesla.start_connect()
+    if action == 'disconnect':
+        tesla.disconnect()
+        return ('Disconnected: tokens deleted from this site. To fully revoke, remove the app under '
+                'Tesla account settings (third-party apps) and delete its key on the car\'s Locks screen.'), None
+    if action in ('approve', 'deny'):
+        if action == 'approve' and not _fresh_reauth():
+            ok, error = _password_ok(form.get('password') or '')
+            if not ok:
+                return f'Approval needs your password again. {error or ""}'.strip(), None
+            session['reauth_at'] = time.time()
+        return tesla.decide(form.get('pending_id') or '', approve=(action == 'approve')), None
+    return 'Unknown action.', None
+
+
+@app.route('/context/admin/tesla', methods=['GET', 'POST'])
+def tesla_admin():
+    missing = _require_context_config()
+    if missing:
+        return missing
+    if not _context_unlocked():
+        return redirect('/context?next=' + quote(request.full_path.rstrip('?'), safe=''))
+
+    flash = session.pop('tesla_flash', None) if request.method == 'GET' else None
+    if request.method == 'POST':
+        token = request.form.get('csrf') or ''
+        if not session.get('csrf') or not hmac.compare_digest(token, session['csrf']):
+            flash = 'Session expired; reload and try again.'
+        else:
+            try:
+                flash, go_to = _tesla_action(request.form)
+                if go_to:
+                    return redirect(go_to)
+            except ValueError as exc:
+                flash = str(exc)
+
+    focus = tesla.get_pending(request.args.get('p') or '') if request.args.get('p') else None
+    status = tesla.account_status()
+    return render_template(
+        'tesla_admin.html',
+        flash=flash,
+        csrf=session.get('csrf', ''),
+        status=status,
+        focus=focus,
+        pending=tesla.list_pending() if db.configured() else [],
+        commands=tesla.recent_commands(50) if db.configured() else [],
+        fresh_reauth=_fresh_reauth(),
+        allowed_peers=tesla.allowed_peers(),
+        location_peers=tesla.location_peers(),
+        peer_names={p['id']: p['display_name'] for p in memory.list_assistants()},
+    )
+
+
+@app.route('/tesla/callback', methods=['GET'])
+def tesla_callback():
+    if not _context_unlocked():
+        return redirect('/context')
+    if request.args.get('error'):
+        msg = f'Tesla sign-in was cancelled ({request.args.get("error")}).'
+    else:
+        try:
+            status = tesla.finish_connect(request.args.get('code') or '', request.args.get('state') or '')
+            msg = f'Connected to {status.get("display_name") or status.get("vin")}.'
+        except ValueError as exc:
+            msg = str(exc)
+    session['tesla_flash'] = msg
+    return redirect('/context/admin/tesla')
 
 
 @app.route('/context/logout', methods=['GET', 'POST'])

@@ -52,6 +52,7 @@
         <p class="context-error">{{ error }}</p>
         {% endif %}
         <form method="post" action="{{ url_for('context_login') }}">
+            {% if next_url %}<input type="hidden" name="next" value="{{ next_url }}">{% endif %}
             <label for="password">Password</label>
             <input id="password" name="password" type="password" autocomplete="current-password" required>
             <button type="submit">Unlock</button>

@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex, nofollow">
+    <title>Tesla control</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v='20260328-responsive-tuning') }}">
+    <style>
+        .context-shell { max-width: 760px; margin: 2rem auto 4rem; padding: 1.5rem; }
+        .context-shell h1, .context-shell h2 { letter-spacing: 0.08em; margin-bottom: 0.75rem; }
+        .context-shell h1 { font-size: 1.15rem; }
+        .context-shell h2 { font-size: 0.95rem; margin-top: 2rem; }
+        .context-shell label { display: block; font-size: 0.75rem; letter-spacing: 0.06em; margin: 0.9rem 0 0.35rem; }
+        .context-shell input[type="password"] { width: 100%; padding: 0.7rem 0.8rem; border: 1px solid #ddd; font: inherit; }
+        .context-actions { display: flex; gap: 0.75rem; flex-wrap: wrap; margin-top: 1rem; }
+        .context-shell button, .context-shell .ghost {
+            border: 1px solid #222; background: #222; color: #fff; padding: 0.6rem 0.9rem;
+            letter-spacing: 0.08em; cursor: pointer; text-decoration: none; font-size: 0.8rem;
+        }
+        .context-shell .ghost { background: #fff; color: #222; }
+        .context-flash { background: #f4f4f4; padding: 0.75rem 0.9rem; margin-bottom: 1rem; font-size: 0.85rem; }
+        .hint { color: #777; font-size: 0.8rem; margin-bottom: 1rem; }
+        .request { border: 2px solid #222; padding: 1rem; margin: 1rem 0; }
+        .request.focus { border-color: #a60; }
+        .request-who { font-size: 1.05rem; letter-spacing: 0.02em; margin-bottom: 0.4rem; }
+        .request-meta { font-size: 0.78rem; color: #555; }
+        .warn { color: #a60; font-size: 0.8rem; }
+        .stat-table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+        .stat-table td, .stat-table th { border-top: 1px solid #eee; padding: 0.4rem 0.25rem; text-align: left; vertical-align: top; }
+        code { font-size: 0.78rem; word-break: break-all; }
+    </style>
+</head>
+<body>
+    <main class="context-shell">
+        <h1>TESLA CONTROL</h1>
+        <p class="hint"><a href="{{ url_for('context_admin') }}">&larr; Shared memory</a></p>
+
+        {% if flash %}
+        <div class="context-flash">{{ flash }}</div>
+        {% endif %}
+
+        {% macro csrf_field() %}<input type="hidden" name="csrf" value="{{ csrf }}">{% endmacro %}
+        {% macro peer(name) %}{{ peer_names.get(name, name) }}{% endmacro %}
+
+        {% macro request_card(r, is_focus=False) %}
+        <div class="request{% if is_focus %} focus{% endif %}">
+            <div class="request-who"><strong>{{ peer(r.peer_id) }}</strong> wants to {{ r.label }}.</div>
+            <div class="request-meta">
+                Asked {{ r.created_at.strftime('%b %d, %H:%M:%S UTC') }} &middot; expires {{ r.expires_at.strftime('%H:%M:%S UTC') }}
+                {% if r.peer_calls_today is defined %}&middot; {{ peer(r.peer_id) }} made {{ r.peer_calls_today }} Tesla call(s) today{% endif %}
+            </div>
+            {% if r.reason %}<div class="request-meta">Reason given: &ldquo;{{ r.reason }}&rdquo;</div>{% endif %}
+            <div class="request-meta">Exact command: <code>{{ r.command }} {{ r.args | tojson }}</code></div>
+            {% if r.status == 'pending' %}
+            <form method="post" action="{{ url_for('tesla_admin') }}">
+                {{ csrf_field() }}
+                <input type="hidden" name="pending_id" value="{{ r.id }}">
+                {% if not fresh_reauth %}
+                <label for="pw-{{ r.id }}">PASSWORD (required to approve)</label>
+                <input id="pw-{{ r.id }}" name="password" type="password" autocomplete="current-password">
+                {% endif %}
+                <div class="context-actions">
+                    <button type="submit" name="action" value="approve">Approve</button>
+                    <button type="submit" name="action" value="deny" class="ghost">Deny</button>
+                </div>
+            </form>
+            {% else %}
+            <div class="request-meta">Status: {{ r.status }}</div>
+            {% endif %}
+        </div>
+        {% endmacro %}
+
+        {% if focus %}
+        <h2>REQUEST</h2>
+        {{ request_card(focus, True) }}
+        {% endif %}
+
+        <h2>PENDING APPROVALS ({{ pending|length }})</h2>
+        <p class="hint">Only approve requests you just asked an assistant for. Each request runs once, exactly as shown, and expires after 5 minutes.</p>
+        {% for r in pending if not focus or r.id != focus.id %}
+            {{ request_card(r) }}
+        {% else %}
+            {% if not focus or focus.status != 'pending' %}<p class="hint">Nothing waiting.</p>{% endif %}
+        {% endfor %}
+
+        <h2>CONNECTION</h2>
+        {% if not status.configured %}
+            <p class="warn">Not configured on this deployment (missing: {{ status.missing | join(', ') }}). Tesla only runs in production.</p>
+        {% elif status.connected %}
+            <p class="hint">Connected to <strong>{{ status.display_name or 'vehicle' }}</strong>{% if status.vin %} (VIN ending {{ status.vin[-6:] }}){% endif %}{% if status.fake %} &mdash; FAKE MODE{% endif %}.</p>
+            <p class="hint">Virtual key: if commands fail with a key error, open <a href="{{ status.pair_key_url }}">{{ status.pair_key_url }}</a> on your phone and approve it in the car.</p>
+            <form method="post" action="{{ url_for('tesla_admin') }}" onsubmit="return confirm('Disconnect Tesla? Assistants lose car access until you reconnect.')">
+                {{ csrf_field() }}
+                <div class="context-actions">
+                    <button type="submit" name="action" value="connect" class="ghost">Reconnect</button>
+                    <button type="submit" name="action" value="disconnect">Disconnect</button>
+                </div>
+            </form>
+        {% else %}
+            <p class="hint">Not connected. You'll sign in on auth.tesla.com and grant vehicle access.</p>
+            <form method="post" action="{{ url_for('tesla_admin') }}">
+                {{ csrf_field() }}
+                <div class="context-actions"><button type="submit" name="action" value="connect">Connect Tesla</button></div>
+            </form>
+        {% endif %}
+        <p class="hint">
+            Assistants with Tesla tools: {{ allowed_peers | map('string') | join(', ') or 'none' }}.
+            Location without approval: {{ location_peers | join(', ') or 'nobody' }}.
+            Unlock and remote start are never available to assistants.
+        </p>
+
+        <h2>RECENT COMMANDS</h2>
+        {% if commands %}
+        <table class="stat-table">
+            <tr><th>When (UTC)</th><th>Who</th><th>Command</th><th>Tier</th><th>Outcome</th></tr>
+            {% for c in commands %}
+            <tr>
+                <td>{{ c.created_at.strftime('%b %d %H:%M') }}</td>
+                <td>{{ peer(c.peer_id) }}</td>
+                <td><code>{{ c.command }}{% if c.args %} {{ c.args | tojson }}{% endif %}</code>{% if c.woke %} &middot; woke car{% endif %}</td>
+                <td>{{ c.tier }}</td>
+                <td>{{ c.outcome }}{% if c.detail and c.outcome != 'ok' %} &mdash; {{ c.detail }}{% endif %}</td>
+            </tr>
+            {% endfor %}
+        </table>
+        {% else %}
+        <p class="hint">No commands yet.</p>
+        {% endif %}
+    </main>
+</body>
+</html>

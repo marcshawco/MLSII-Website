@@ -132,6 +132,7 @@
         <p class="hint">
             One memory for Claude, Gemini, Grok and Muse. MCP endpoint: <code>{{ request.url_root }}mcp</code>
         </p>
+        <p class="hint"><a href="{{ url_for('tesla_admin') }}">Tesla control &rarr;</a> connection, approvals and command log.</p>
 
         {% if flash %}
         <div class="context-flash">{{ flash }}</div>
