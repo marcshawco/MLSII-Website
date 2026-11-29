@@ -31,6 +31,7 @@ PASSWORD = 'test-password-verify'
 os.environ['CONTEXT_PASSWORD'] = PASSWORD
 os.environ['CRON_SECRET'] = 'test-cron-secret'
 os.environ['REASONING_FAKE'] = '1'
+os.environ['TESLA_FAKE'] = '1'
 
 from app import app  # noqa: E402  (loads .env files first)
 
@@ -38,6 +39,9 @@ from app import app  # noqa: E402  (loads .env files first)
 os.environ['DATABASE_URL'] = TEST_DB
 os.environ['CONTEXT_PASSWORD'] = PASSWORD
 os.environ['REASONING_FAKE'] = '1'
+os.environ['TESLA_FAKE'] = '1'
+for _name in ('TESLA_ALLOWED_PEERS', 'TESLA_LOCATION_PEERS', 'TESLA_PRIVATE_KEY'):
+    os.environ.pop(_name, None)
 os.environ.pop('POSTGRES_URL', None)
 
 import db  # noqa: E402
@@ -56,7 +60,8 @@ def reset_db():
     db.apply_schema()
     db.execute(
         'TRUNCATE conclusions, messages, sessions, peer_cards, peer_card_history, jobs, dream_runs, '
-        'oauth_tokens, oauth_codes, oauth_clients, auth_failures, import_items, import_batches '
+        'oauth_tokens, oauth_codes, oauth_clients, auth_failures, import_items, import_batches, '
+        'tesla_commands, tesla_pending, tesla_account, tesla_oauth_states '
         'RESTART IDENTITY CASCADE'
     )
     db.execute(
@@ -118,6 +123,109 @@ class Mcp:
         return json.loads(text)
 
 
+def tesla_checks(client, claude, gemini):
+    import tesla
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    # Public key route: 404 until a key is configured, then the PEM of its public half
+    assert client.get('/.well-known/appspecific/com.tesla.3p.public-key.pem').status_code == 404
+    key = ec.generate_private_key(ec.SECP256R1())
+    os.environ['TESLA_PRIVATE_KEY'] = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                        serialization.NoEncryption()).decode().replace('\n', '\\n')
+    pem = client.get('/.well-known/appspecific/com.tesla.3p.public-key.pem')
+    assert pem.status_code == 200 and b'BEGIN PUBLIC KEY' in pem.data and b'PRIVATE' not in pem.data
+    os.environ.pop('TESLA_PRIVATE_KEY')
+
+    # Not configured outside fake mode (e.g. Preview without secrets)
+    os.environ['TESLA_FAKE'] = '0'
+    assert 'not configured' in claude.tool('tesla_status')['error']
+    os.environ['TESLA_FAKE'] = '1'
+
+    status = claude.tool('tesla_status')
+    assert status['state'] == 'online' and 'latitude' not in json.dumps(status)
+    assert claude.tool('tesla_climate', action='start')['ok']
+    temp = claude.tool('tesla_climate', action='set_temperature', temperature=72)
+    assert temp['celsius'] == 22.0, temp
+    assert 'between' in claude.tool('tesla_climate', action='set_temperature', temperature=95)['error']
+    assert claude.tool('tesla_climate', action='seat_heater', seat='driver', level=3)['ok']
+    assert claude.tool('tesla_navigate', destination='Ponce City Market, Atlanta')['destination'].startswith('Ponce')
+    assert 'not available' in claude.tool('tesla_sensitive', action='unlock')['error']
+
+    # Instant tier: 10 per peer per hour (invalid arguments are rejected before they count)
+    used = db.fetch_one("SELECT count(*) AS n FROM tesla_commands WHERE peer_id = 'claude' AND tier = 'instant'")['n']
+    for _ in range(10 - used):
+        assert claude.tool('tesla_lock')['ok']
+    limited = claude.tool('tesla_lock')
+    assert 'Rate limit' in limited['error'], limited
+    assert gemini.tool('tesla_lock')['ok']  # limits are per peer
+
+    # Approval tier: request, unguessable id, scoped to the requesting peer
+    req = claude.tool('tesla_sensitive', action='flash', reason='finding the car')
+    pid = req['request_id']
+    assert req['status'] == 'awaiting_approval' and len(pid) == 36 and pid in req['approve_url']
+    assert claude.tool('tesla_pending_status', request_id=pid)['status'] == 'pending'
+    assert 'No such request' in gemini.tool('tesla_pending_status', request_id=pid)['error']
+    assert 'No such request' in claude.tool('tesla_pending_status', request_id='1')['error']
+
+    # Approval page needs the owner session; login returns to the request
+    page = client.get(f'/context/admin/tesla?p={pid}')
+    assert page.status_code == 302 and '/context?next=' in page.headers['Location']
+    login = client.post('/context', data={'password': PASSWORD, 'next': f'/context/admin/tesla?p={pid}'})
+    assert login.status_code == 302 and login.headers['Location'].endswith(f'/context/admin/tesla?p={pid}')
+    evil = client.post('/context', data={'password': PASSWORD, 'next': '//evil.example/x'})
+    assert evil.headers['Location'].endswith('/context/admin')
+    page = client.get(f'/context/admin/tesla?p={pid}')
+    assert page.status_code == 200 and b'wants to flash the lights' in page.data and b'finding the car' in page.data
+    assert b'flash {}' in page.data  # exact stored command is shown
+    with client.session_transaction() as sess:
+        csrf = sess['csrf']
+        sess['reauth_at'] = 0  # pretend the login was long ago
+    assert b'Session expired' in client.post('/context/admin/tesla', data={'action': 'approve', 'pending_id': pid}).data
+    stale = client.post('/context/admin/tesla', data={'action': 'approve', 'pending_id': pid, 'csrf': csrf})
+    assert b'needs your password' in stale.data
+    assert claude.tool('tesla_pending_status', request_id=pid)['status'] == 'pending'
+    done = client.post('/context/admin/tesla', data={'action': 'approve', 'pending_id': pid, 'csrf': csrf,
+                                                     'password': PASSWORD})
+    assert b'Done: flash the lights' in done.data, done.data
+    assert b'already executed' in client.post('/context/admin/tesla', data={
+        'action': 'approve', 'pending_id': pid, 'csrf': csrf}).data
+    assert claude.tool('tesla_pending_status', request_id=pid)['status'] == 'executed'
+
+    # Expired requests never run; denied ones are recorded
+    old = claude.tool('tesla_sensitive', action='open_frunk')['request_id']
+    db.execute("UPDATE tesla_pending SET expires_at = now() - interval '1 second' WHERE id = %s", (old,))
+    assert claude.tool('tesla_pending_status', request_id=old)['status'] == 'expired'
+    assert b'expired' in client.post('/context/admin/tesla', data={
+        'action': 'approve', 'pending_id': old, 'csrf': csrf}).data
+    deny = claude.tool('tesla_sensitive', action='honk')['request_id']
+    assert b'Denied' in client.post('/context/admin/tesla', data={'action': 'deny', 'pending_id': deny, 'csrf': csrf}).data
+    assert claude.tool('tesla_pending_status', request_id=deny)['status'] == 'denied'
+
+    # Location: approval by default, result goes only to the requesting peer
+    loc = claude.tool('tesla_location', reason='where did I park')
+    assert loc['status'] == 'awaiting_approval'
+    client.post('/context/admin/tesla', data={'action': 'approve', 'pending_id': loc['request_id'], 'csrf': csrf})
+    got = claude.tool('tesla_pending_status', request_id=loc['request_id'])
+    assert got['status'] == 'executed' and 'latitude' in got['result'], got
+    os.environ['TESLA_LOCATION_PEERS'] = 'gemini'
+    assert 'latitude' in gemini.tool('tesla_location')
+    os.environ.pop('TESLA_LOCATION_PEERS')
+
+    # Approval requests are capped at 5 per peer per hour
+    assert claude.tool('tesla_sensitive', action='flash')['status'] == 'awaiting_approval'  # 5th request
+    assert 'Rate limit' in claude.tool('tesla_sensitive', action='flash')['error']
+
+    # Audit log never stores coordinates
+    rows = db.fetch_all('SELECT * FROM tesla_commands')
+    assert {'ok', 'rate_limited', 'pending', 'denied'} <= {r['outcome'] for r in rows}
+    assert '33.749' not in json.dumps(rows, default=str)
+    admin = client.get('/context/admin/tesla')
+    assert b'RECENT COMMANDS' in admin.data and b'FAKE MODE' in admin.data
+    assert b'Tesla control' in client.get('/context/admin').data
+    client.get('/context/logout')
+
+
 def main() -> int:
     reset_db()
     client = app.test_client()
@@ -150,8 +258,9 @@ def main() -> int:
     assert init['protocolVersion'] == '2025-06-18'
     assert claude.rpc('initialize', {'protocolVersion': '1999-01-01'})['result']['protocolVersion'] == '2025-06-18'
     names = {t['name'] for t in claude.rpc('tools/list')['result']['tools']}
+    import tesla  # noqa: E402
     assert names == {'get_context', 'search_memory', 'remember', 'log_session', 'correct_memory',
-                     'ask_memory', 'get_peer_card'}, names
+                     'ask_memory', 'get_peer_card'} | tesla.TOOL_NAMES, names
 
     # remember + dedupe (identical text reinforces instead of duplicating)
     first = claude.tool('remember', facts=[
@@ -270,6 +379,9 @@ def main() -> int:
     sse = client.get('/mcp', headers={'Authorization': f'Bearer {new_access}', 'Accept': 'text/event-stream'})
     assert sse.status_code == 405
 
+    # ---------------------------------------------------------------- Tesla
+    tesla_checks(client, Mcp(client, new_access), gemini)  # claude, after token rotation
+
     # Owner UI: login, CSRF, review queue approve, card edit, revoke
     assert client.post('/context', data={'password': 'wrong'}).status_code == 200
     login = client.post('/context', data={'password': PASSWORD})
@@ -300,6 +412,9 @@ def main() -> int:
     pplx = Mcp(client, perplexity_tokens['access_token'])
     assert pplx.tool('remember', facts=['Marcus uses Perplexity for research.'])['stored'][0]['result'] == 'created'
     assert any(m['observer'] == 'perplexity' for m in pplx.tool('search_memory', query='Perplexity research')['matches'])
+    # Peers outside TESLA_ALLOWED_PEERS don't see or use the Tesla tools
+    assert not {t['name'] for t in pplx.rpc('tools/list')['result']['tools']} & tesla.TOOL_NAMES
+    assert 'not allowed' in pplx.tool('tesla_lock')['error']
 
     # Duplicate rule: names/numbers must match unless near-identical
     assert not memory._is_duplicate('Marcus drives a Tesla Model 3', 'Marcus drives a Tesla Model Y', 0.96)
